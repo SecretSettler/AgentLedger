@@ -104,7 +104,14 @@
 
   /* ------------------------------------------------------------- time */
   const pad2 = (n) => String(n).padStart(2, '0');
-  AL.nowIso = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const isoSeconds = (d) => d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  AL.nowIso = () => isoSeconds(new Date());
+  // The time to put on a changed row. Merging keeps the later `updated` and counts whole seconds, so a change made in
+  // the same second as the copy it replaces (or while that copy's clock was ahead) must still come out later.
+  AL.stampAfter = function (prev) {
+    const now = AL.nowIso(), t = Date.parse(prev || '');
+    return !prev || now > prev || isNaN(t) ? now : isoSeconds(new Date(t + 1000));
+  };
   AL.fmtTime = function (iso) {
     if (!iso) return '';
     const d = new Date(iso);
@@ -230,13 +237,18 @@
       this.persist();
       this.emit();
     }
-    put(row) {
-      const r = AL.normRow(Object.assign({}, row, { updated: AL.nowIso() }));
-      delete r._synced;
-      this.local.set(r.id, r);
+    put(row) { return this.putAll([row])[0]; }
+    putAll(rows) {
+      const out = rows.map((row) => {
+        const cur = this.get(row.id);
+        const r = AL.normRow(Object.assign({}, row, { updated: AL.stampAfter(cur && cur.updated) }));
+        delete r._synced;
+        this.local.set(r.id, r);
+        return r;
+      });
       this.persist();
       this.emit();
-      return r;
+      return out;
     }
     get(id) {
       const l = this.local.get(id), r = this.remote.get(id);
@@ -258,6 +270,63 @@
       this.emit();
     }
     clearLocal() { this.local.clear(); this.persist(); this.emit(); }
+  };
+
+  // Saves rows in the background as they are written: one request at a time, whatever is added meanwhile goes in the
+  // next one. Only the ids it was given are sent, never older drafts. Rows that could not be saved stay dirty and are
+  // tried again with the next change. `send(rows)` saves them and marks them synced; `onEnd(error)` runs when it stops.
+  AL.AutoSave = class {
+    constructor(comments, send, onEnd) {
+      this.comments = comments;
+      this.send = send;
+      this.onEnd = onEnd || (() => {});
+      this.pending = new Set();
+      this.inflight = new Set();
+      this.running = null;
+    }
+    get busy() { return !!this.running; }
+    saving(id) { return this.busy && (this.pending.has(id) || this.inflight.has(id)); }
+    add(ids) {
+      for (const id of ids) this.pending.add(id);
+      if (!this.running) this.running = this.run();
+      return this.running;
+    }
+    async settle() { while (this.running) await this.running; }
+    // Rows saved some other way (Ask, Sync) or discarded need no retry.
+    refresh() { for (const id of [...this.pending]) if (!this.comments.isDirty(id)) this.pending.delete(id); }
+    async run() {
+      await null;  // so `running` is set before anything below can clear it
+      let error = null;
+      while (this.pending.size && !error) {
+        const rows = [...this.pending].filter((id) => this.comments.isDirty(id)).map((id) => this.comments.get(id));
+        this.pending.clear();
+        if (!rows.length) break;
+        this.inflight = new Set(rows.map((r) => r.id));
+        const { failed, reason } = await this.attempt(rows);
+        this.inflight.clear();
+        for (const r of failed) this.pending.add(r.id);
+        error = reason;
+      }
+      this.running = null;
+      this.onEnd(error);
+    }
+    async attempt(rows) {
+      try {
+        await this.send(rows);
+        return { failed: [], reason: null };
+      } catch (e) {
+        // The server refuses a whole request for one bad row (a body that is too long): save the others without it.
+        if (rows.length < 2 || (e.status !== 400 && e.status !== 413)) return { failed: rows, reason: e };
+        const failed = [];
+        let reason = null;
+        for (const r of rows) {
+          const one = await this.attempt([r]);
+          failed.push(...one.failed);
+          reason = one.reason || reason;
+        }
+        return { failed, reason };
+      }
+    }
   };
 
   AL.threads = function (rows) {
@@ -310,14 +379,17 @@
     label() {
       return this.mode === 'server' ? 'Save to store' : this.mode === 'github' ? 'Save to GitHub' : '';
     }
-    async post(path, body) {
+    async post(path, body, { keepalive = false } = {}) {
+      const text = JSON.stringify(body);
       const r = await fetch(this.store.root + path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-AgentLedger': '1' },
-        body: JSON.stringify(body),
+        body: text,
+        // Lets the request finish when the page is closed right after it; browsers allow this up to 64 KiB.
+        keepalive: keepalive && new TextEncoder().encode(text).length < 60000,
       });
       const j = await r.json().catch(() => ({}));
-      if (!r.ok || !j.ok) throw new Error(j.error || `server answered ${r.status}`);
+      if (!r.ok || !j.ok) throw Object.assign(new Error(j.error || `server answered ${r.status}`), { status: r.status });
       return j;
     }
     // The store's git state (only for the machine running `agentledger serve`).
@@ -362,7 +434,7 @@
       throw new Error('No save target: export the CSV instead.');
     }
     async saveServer(rows) {
-      return (await this.post('__agentledger/comments', { rows })).rows || [];
+      return (await this.post('__agentledger/comments', { rows }, { keepalive: true })).rows || [];
     }
     async saveGitHub(rows, pathFor) {
       const gh = this.store.github;

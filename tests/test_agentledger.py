@@ -26,7 +26,7 @@ from agentledger.modules import split_modules
 from agentledger.sanitize import sanitize
 from agentledger.server import serve
 from agentledger.traces import detect_session, load_trace_state, prepared_dir
-from agentledger.store import LedgerError, Store, init_store
+from agentledger.store import LedgerError, Store, init_store, stamp_after
 
 DEMO = Path(__file__).resolve().parent.parent / "agentledger" / "demo"
 
@@ -212,6 +212,29 @@ class StoreFlowTests(unittest.TestCase):
         self.assertEqual(manifest["projects"][0]["reports"][0]["children"][0]["id"], "demo/benchmark/dna")
         self.assertTrue(written)
         self.assertEqual(build(s), [], "rebuilding an unchanged store must not rewrite files")
+
+    def test_a_change_in_the_same_second_is_kept(self):
+        # Merging keeps the later `updated` and counts whole seconds: an agent that adds and resolves a thread at once
+        # used to be told "resolved" while the store kept it open.
+        s = self.store
+        s.publish("p/r", DEMO / "dna-primer.md")
+        with mock.patch("agentledger.store.now_iso", return_value="2026-01-01T00:00:00Z"):
+            row = s.add_comment("p/r", "x")
+            for status in ("resolved", "open", "wontfix"):
+                s.set_status(row["id"], status)
+                self.assertEqual(s.find_comment(row["id"])["status"], status)
+            other = s.add_comment("p/r", "y")
+            s.reply(other["id"], "done", status="resolved")
+            self.assertEqual(s.find_comment(other["id"])["status"], "resolved")
+            third = s.add_comment("p/r", "z")
+            v2 = s.publish("p/r", DEMO / "dna-primer.md", resolves=[third["id"]])
+            self.assertEqual(s.find_comment(third["id"])["resolved_in"], str(v2.number))
+
+    def test_a_change_to_a_row_from_a_clock_ahead_is_kept(self):
+        self.assertEqual(stamp_after("2999-12-31T23:59:59Z"), "3000-01-01T00:00:00Z")
+        self.assertGreater(stamp_after("2020-01-01T00:00:00Z"), "2026")
+        self.assertGreater(stamp_after(""), "2026")
+        self.assertRegex(stamp_after("zz not a time"), r"^\d{4}-\d\d-\d\dT")
 
     def test_bad_ids_are_rejected(self):
         for bad in ("demo", "Demo/X", "demo/v001", "demo/assets", "../x/y"):

@@ -30,7 +30,7 @@ import os
 import re
 import shutil
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -56,6 +56,18 @@ class LedgerError(Exception):
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def stamp_after(prev: str) -> str:
+    """The ``updated`` time for a changed comment row.  Merging keeps the later one and counts whole seconds, so a
+    change made in the same second as the row it replaces (or while that row's clock was ahead) must come out later."""
+    now = now_iso()
+    if not prev or now > prev:
+        return now
+    try:
+        return (datetime.strptime(prev, "%Y-%m-%dT%H:%M:%SZ") + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError):
+        return now
 
 
 def read_json(path: Path) -> dict:
@@ -564,7 +576,7 @@ class Store:
             row["resolved_in"] = str(resolved_in or (report.latest.number if report.latest else row["version"]))
         elif status == "open":
             row["resolved_in"] = ""
-        row["updated"] = now_iso()
+        row["updated"] = stamp_after(row["updated"])
         return row
 
 

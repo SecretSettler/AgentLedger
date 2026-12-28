@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Comments save themselves.** On a page served by `agentledger open` or `serve`, a comment, reply, edit, resolve,
+  reopen or deletion goes into the store as you make it, without pressing Save. One request runs at a time, a failed
+  save keeps the comment in the browser with a Save button, and drafts from before are not sent on their own. Sync
+  still commits and pushes only when pressed; saving to GitHub and exporting a CSV stay manual.
+- An open reply or edit box keeps its text, cursor and half-composed input (Chinese, Japanese, Korean) when the panel
+  refreshes; it used to be thrown away.
+- A thread resolved, reopened or edited in the same second it was last saved, or after someone whose clock is ahead,
+  keeps the change; the page and `agentledger comments resolve` used to report success and drop it.
 - **Pi and Antigravity support.** `agentledger setup` now installs the `agentledger` skill for **Pi**
   (`$PI_CODING_AGENT_DIR/skills` or `~/.pi/agent/skills`) and **Antigravity** (`$ANTIGRAVITY_HOME/config/skills` or
   `~/.gemini/config/skills`) alongside Claude Code and Codex, with `--agent claude|codex|pi|antigravity|all` to install
