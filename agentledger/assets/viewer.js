@@ -9,8 +9,13 @@
   const V = D.version.n;
   const comments = new AL.Comments(D.store.key, D.report.id);
   const sync = new AL.Sync(D.store);
+  const ready = sync.detect();  // where comments can be saved; autosave waits for the answer
+  const auto = new AL.AutoSave(comments, saveRows, autosaved);
   const ui = { panel: false, filter: 'open', scope: 'all', focus: null, compose: null, kind: 'question', anchors: new Map(), active: 0, asking: new Map(),
     drafts: new Map(),     // thread id -> unsent follow-up text, so a re-render never loses what is being typed
+    replyBoxes: new Map(), // thread id -> its open reply box, and
+    editBoxes: new Map(),  // comment id -> its open edit box: kept as they are through re-renders
+    composing: false, renderLater: false,  // an input method is composing in the list: re-rendering would cut it off
     followFocus: null,     // thread whose follow-up box gets the cursor back once the agent has answered
     git: null, syncing: false };  // the store's git state (owner only) and a Sync in flight
   let reviewer = AL.storage.get('agentledger:name', '');
@@ -313,6 +318,11 @@
     tabsBox = h('div.al-tabs', { role: 'tablist' });
     composerBox = h('div.al-composer', { hidden: true });
     threadsBox = h('div.al-threads', { 'aria-live': 'polite' });
+    threadsBox.addEventListener('compositionstart', () => { ui.composing = true; });
+    threadsBox.addEventListener('compositionend', () => {
+      ui.composing = false;
+      if (ui.renderLater) setTimeout(renderPanel, 0);  // once the composed text has reached the box
+    });
     panel = h('aside.al-panel', { hidden: true, 'aria-label': 'Review comments' },
       h('div.al-panel-head', null,
         h('div.al-panel-title', null, h('h2', null, 'Review comments'), nameInput, iconBtn('x', 'Close (Esc)', closePanel)),
@@ -383,11 +393,13 @@
     // sync status
     const dirty = comments.dirty().length;
     syncBar.replaceChildren();
-    const where = sync.mode === 'server' ? h('span', null, 'Saving to the store via ', h('code', null, 'agentledger serve'))
+    const where = sync.mode === 'server' ? h('span', null, 'Saves automatically via ', h('code', null, 'agentledger serve'))
       : sync.mode === 'github' ? h('span', null, 'Saving to ', h('code', null, `${D.store.github.repo}@${D.store.github.branch}`))
         : h('span', null, 'Offline copy: export the CSV, then ', h('code', null, 'agentledger comments import'));
-    syncBar.append(dirty ? h('span.al-pill.is-local', null, `${dirty} unsaved`) : h('span.al-pill.is-resolved', null, 'all saved'), where);
-    if (sync.mode !== 'none') {
+    syncBar.append(auto.busy ? h('span.al-pill', null, 'saving…')
+      : dirty ? h('span.al-pill.is-local', null, `${dirty} unsaved`) : h('span.al-pill.is-resolved', null, 'all saved'), where);
+    // Served by agentledger, comments save themselves: the button is for what is left (a failed save, older drafts, an import).
+    if (sync.mode === 'github' || (sync.mode === 'server' && dirty && !auto.busy)) {
       const b = btn('save', sync.label(), saveComments, '.is-small.is-primary');
       b.disabled = !dirty;
       syncBar.append(b);
@@ -417,29 +429,33 @@
       })());
 
     renderComposer();
+    ui.renderLater = ui.composing;
+    if (ui.composing) return;
     const list = listedThreads();
-    const act = document.activeElement;  // a follow-up being typed keeps its cursor through the re-render
-    const typingIn = act && act.classList.contains('al-followup-input') && threadsBox.contains(act)
-      ? { cid: act.dataset.cid, start: act.selectionStart, end: act.selectionEnd } : null;
+    const act = document.activeElement;  // text being typed keeps its cursor through the re-render
+    const typingIn = act && act.tagName === 'TEXTAREA' && threadsBox.contains(act)
+      ? { el: act, cid: act.dataset.cid, start: act.selectionStart, end: act.selectionEnd, top: act.scrollTop } : null;
     threadsBox.replaceChildren(...(list.length ? list.map(threadEl) : [h('div.al-empty', null,
       ui.filter === 'open' ? 'No open threads. Select any text in the report and press ' : 'Nothing here yet. Select text and press ',
       h('strong', null, 'Comment'), ', or use the ', AL.iconEl('comment'), ' button on a module.')]));
     if (ui.focus) { const el = threadsBox.querySelector(`[data-cid="${CSS.escape(ui.focus)}"]`); if (el) el.classList.add('is-focus'); }
     if (typingIn) {
-      const ta = threadsBox.querySelector(`.al-followup-input[data-cid="${CSS.escape(typingIn.cid)}"]`);
-      if (ta) { ta.focus({ preventScroll: true }); ta.setSelectionRange(typingIn.start, typingIn.end); }
+      const ta = typingIn.el.isConnected ? typingIn.el  // a reply or edit box is the same element, put back
+        : typingIn.cid ? threadsBox.querySelector(`.al-followup-input[data-cid="${CSS.escape(typingIn.cid)}"]`) : null;
+      if (ta) { ta.focus({ preventScroll: true }); ta.setSelectionRange(typingIn.start, typingIn.end); ta.scrollTop = typingIn.top; }
     }
 
   }
 
   function msgEl(m, isReply) {
-    const body = h('div.al-msg-body', { html: linkTraceRefs(AL.mdLite(m.body)) });
+    const body = ui.editBoxes.get(m.id) || h('div.al-msg-body', { html: linkTraceRefs(AL.mdLite(m.body)) });
     return h('div.al-msg' + (isReply ? '.is-reply' : '') + (m.role === 'agent' ? '.is-agent' : ''), { dataset: { mid: m.id } },
       h('div.al-msg-head', null,
         h('b', null, m.author || 'anonymous'),
         m.role === 'agent' ? h('span.al-pill.is-agent', null, 'agent') : null,
         h('time', { datetime: m.created, title: m.created }, AL.fmtTime(m.created)),
-        comments.isDirty(m.id) ? h('span.al-pill.is-local', { title: 'Only in this browser — save or export' }, 'unsaved') : null),
+        !comments.isDirty(m.id) ? null : auto.saving(m.id) ? h('span.al-pill', null, 'saving…')
+          : h('span.al-pill.is-local', { title: 'Only in this browser — save or export' }, 'unsaved')),
       body);
   }
 
@@ -447,7 +463,6 @@
     const r = t.root;
     const a = ui.anchors.get(r.id) || {};
     const mod = modInfo.get(a.module || r.module);
-    const replyBox = h('div.al-replybox', { hidden: true });
     const follow = followupEl(t);
     const el = h('div.al-thread' + (r.status !== 'open' ? '.is-closed' : ''), { dataset: { cid: r.id } },
       h('div.al-thread-top', null,
@@ -463,14 +478,14 @@
       follow,
       h('div.al-thread-actions', null,
         btn('go', 'go', () => go(r.id), '.is-small', 'Scroll to the commented text'),
-        follow ? null : btn('reply', 'reply', () => openReply(replyBox, r), '.is-small'),
+        follow ? null : btn('reply', 'reply', () => openReply(r), '.is-small'),
         follow || ui.asking.has(r.id) || !sync.askBackend ? null : btn('spark', 'ask', () => askAgent(r.id), '.is-small', `Have ${askName()} answer this thread`),
         r.status === 'open'
           ? btn('check', 'resolve', () => setStatus(r, 'resolved'), '.is-small')
           : btn('reopen', 'reopen', () => setStatus(r, 'open'), '.is-small'),
-        (r.author && r.author === reviewer) || comments.isDirty(r.id) ? btn('edit', 'edit', () => editMsg(el, r), '.is-small.is-ghost') : null,
+        (r.author && r.author === reviewer) || comments.isDirty(r.id) ? btn('edit', 'edit', () => editMsg(r), '.is-small.is-ghost') : null,
         btn('trash', 'delete', () => removeThread(r), '.is-small.is-ghost.is-danger')),
-      replyBox);
+      ui.replyBoxes.get(r.id));
     return el;
   }
 
@@ -485,9 +500,10 @@
 
   function postReply(root, text) {
     const ts = AL.nowIso();
-    comments.put({ id: AL.newId(), reply_to: root.id, report: root.report, version: root.version, module: root.module,
+    const row = comments.put({ id: AL.newId(), reply_to: root.id, report: root.report, version: root.version, module: root.module,
       body: text, author: reviewer, role: 'human', status: '', created: ts, updated: ts });
     ui.focus = root.id;
+    autosave([row.id]);
   }
 
   // Once the agent has answered in a thread, the thread reads as a conversation: a box under the last answer
@@ -528,37 +544,48 @@
         btn('spark', 'Ask', ask, '.is-small.is-primary', `Send and have ${askName()} answer`)));
   }
 
-  function openReply(box, root) {
-    if (!box.hidden) { box.hidden = true; return; }
+  function openReply(root) {
+    const close = () => { ui.replyBoxes.delete(root.id); renderPanel(); };
+    if (ui.replyBoxes.has(root.id)) return close();
     const ta = h('textarea.al-textarea', { placeholder: 'Reply… (Ctrl/⌘+Enter to send)' });
     const send = () => {
       if (needName() || !ta.value.trim()) return false;
+      ui.replyBoxes.delete(root.id);
       postReply(root, ta.value.trim());
       return true;
     };
-    ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); if (e.key === 'Escape') box.hidden = true; });
-    box.replaceChildren(ta, h('div.al-composer-row', null, btn(null, 'Cancel', () => { box.hidden = true; }, '.is-small'),
+    ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); if (e.key === 'Escape' && !e.isComposing) close(); });
+    ui.replyBoxes.set(root.id, h('div.al-replybox', null, ta, h('div.al-composer-row', null, btn(null, 'Cancel', close, '.is-small'),
       btn('reply', 'Reply', send, sync.askBackend ? '.is-small' : '.is-small.is-primary'),
       sync.askBackend ? btn('spark', 'Reply & ask', () => { if (send()) askAgent(root.id); }, '.is-small.is-primary',
-        `Send your reply and have ${askName()} answer it`) : null));
-    box.hidden = false;
+        `Send your reply and have ${askName()} answer it`) : null)));
+    renderPanel();
     ta.focus();
   }
 
-  function editMsg(el, row) {
-    const msg = el.querySelector(`[data-mid="${CSS.escape(row.id)}"] .al-msg-body`);
-    if (!msg || msg.querySelector('textarea')) return;
+  function editMsg(row) {
+    const open = ui.editBoxes.get(row.id);
+    if (open) return open.querySelector('textarea').focus();
     const ta = h('textarea.al-textarea');
     ta.value = row.body;
-    const save = () => { if (ta.value.trim() && ta.value.trim() !== row.body) comments.put(Object.assign({}, comments.get(row.id), { body: ta.value.trim() })); else renderPanel(); };
-    ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); if (e.key === 'Escape') renderPanel(); });
-    msg.replaceChildren(ta, h('div.al-composer-row', null, btn(null, 'Cancel', renderPanel, '.is-small'), btn('check', 'Save', save, '.is-small.is-primary')));
+    const close = () => { ui.editBoxes.delete(row.id); renderPanel(); };
+    const save = () => {
+      const text = ta.value.trim();
+      ui.editBoxes.delete(row.id);
+      if (!text || text === row.body) return renderPanel();
+      comments.put(Object.assign({}, comments.get(row.id), { body: text }));
+      autosave([row.id]);
+    };
+    ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); if (e.key === 'Escape' && !e.isComposing) close(); });
+    ui.editBoxes.set(row.id, h('div.al-msg-body', null, ta, h('div.al-composer-row', null, btn(null, 'Cancel', close, '.is-small'), btn('check', 'Save', save, '.is-small.is-primary'))));
+    renderPanel();
     ta.focus();
   }
 
   function setStatus(root, status) {
     const cur = comments.get(root.id);
     comments.put(Object.assign({}, cur, { status, resolved_in: status === 'resolved' ? String(V) : '' }));
+    autosave([root.id]);
     AL.toast(status === 'resolved' ? 'Thread resolved' : 'Thread reopened');
   }
 
@@ -567,7 +594,10 @@
       label: 'Delete', primary: true,
       run: () => {
         const rows = [root, ...reportRows().filter((r) => r.reply_to === root.id)];
-        comments.addLocal(rows.map((r) => Object.assign({}, comments.get(r.id), { status: 'deleted', updated: AL.nowIso() })));
+        ui.replyBoxes.delete(root.id);
+        rows.forEach((r) => ui.editBoxes.delete(r.id));
+        comments.putAll(rows.map((r) => Object.assign({}, comments.get(r.id), { status: 'deleted' })));
+        autosave(rows.map((r) => r.id));
       },
     }]);
   }
@@ -584,16 +614,18 @@
     if (!sync.askBackend) return askUnavailable();
     const cur = ui.asking.get(threadId);
     if (cur && cur.status === 'running') return;
-    const rows = comments.dirty();
     ui.asking.set(threadId, { status: 'running', progress: [`Sending to ${askName()}…`] });
     ui.focus = threadId;
     ui.reveal = threadId;
     renderPanel();
     try {
+      await saved();
+      const rows = comments.dirty();
       const r = await sync.ask(rows, threadId);
       Object.assign(ui.asking.get(threadId), { job: r.job, backend: r.backend });
       comments.markSynced(rows);
       comments.addRemote((r.rows || []).filter((x) => x.report === D.report.id));
+      auto.refresh();
       pollAsk(threadId);
     } catch (e) {
       ui.asking.set(threadId, { status: 'error', error: e.message, progress: [] });
@@ -691,9 +723,13 @@
       if (ui.filter === 'closed') ui.filter = 'open';
       composerBox.dataset.for = '';
       comments.put(row);
+      const stored = autosave([row.id]);
       if (asking) return askAgent(row.id);
-      AL.toast(sync.mode === 'none' ? 'Comment kept in this browser — export the CSV when done'
-        : sync.canSync ? 'Comment added — Save keeps it in the store, Sync also pushes it for others' : 'Comment added — save when ready');
+      stored.then((ok) => {
+        if (ok) AL.toast(sync.canSync ? 'Comment saved · Sync shares it with others' : 'Comment saved');
+        else if (sync.mode === 'none') AL.toast('Comment kept in this browser — export the CSV when done');
+        else if (sync.mode === 'github') AL.toast('Comment added — save when ready');
+      });
     };
     const cancel = () => { ui.compose = null; composerBox.dataset.for = ''; unwrapMarks('mark.al-hl.is-draft'); renderComposer(); };
     ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); if (e.key === 'Escape') { e.stopPropagation(); cancel(); } });
@@ -733,21 +769,47 @@
     });
     AL.copy(brief).then((ok) => AL.toast(ok ? `Copied ${list.length} thread${list.length === 1 ? '' : 's'} as an agent brief` : 'Copy failed', ok ? '' : 'error'));
   }
-  function clearLocal() {
+  async function clearLocal() {
+    await saved();
     const n = comments.dirty().length;
     if (!n) return AL.toast('Nothing unsaved in this browser');
     AL.modal(`Discard ${n} unsaved change${n === 1 ? '' : 's'}?`, h('p', null, 'This removes comments and edits that exist only in this browser. Saved threads are not affected.'),
-      [{ label: 'Discard', primary: true, run: () => comments.clearLocal() }]);
+      [{ label: 'Discard', primary: true, run: () => { comments.clearLocal(); auto.refresh(); } }]);
   }
+
+  async function saveRows(rows) {
+    const got = await sync.save(rows, (r) => { const v = versionOf(r.version); return v && v.comments_path; });
+    comments.markSynced(rows);
+    comments.addRemote(got.filter((r) => r.report === D.report.id), { prune: sync.mode === 'server' });
+  }
+  // Save what was just written, when `agentledger serve` is there to take it: a GitHub save is a commit and may ask for
+  // a token, so it stays a button. Resolves to whether these rows are in the store now.
+  async function autosave(ids) {
+    await ready;
+    if (sync.mode !== 'server') return false;
+    await auto.add(ids);
+    return !ids.some((id) => comments.isDirty(id));
+  }
+  function autosaved(error) {
+    if (error) AL.toast(`Not saved: ${error.status ? error.message : 'agentledger serve does not answer'}. Kept in this browser; press Save to try again.`, 'error');
+    renderPanel();
+    refreshGit();
+  }
+  // Ask, Sync and Clear start once a save in flight is done, so the same rows are not sent twice.
+  async function saved() { await ready; await auto.settle(); }
+  // The Save button: everything unsaved, older drafts and imports included.
   async function saveComments() {
+    await saved();
     const rows = comments.dirty();
     if (!rows.length) return;
+    const done = () => AL.toast(`Saved ${rows.length} change${rows.length === 1 ? '' : 's'}` + (sync.canSync ? ' · Sync shares them' : ''));
+    if (sync.mode === 'server') {
+      if (await autosave(rows.map((r) => r.id))) done();
+      return;
+    }
     try {
-      const saved = await sync.save(rows, (r) => { const v = versionOf(r.version); return v && v.comments_path; });
-      comments.markSynced(rows);
-      comments.addRemote(saved.filter((r) => r.report === D.report.id), { prune: sync.mode === 'server' });
-      AL.toast(`Saved ${rows.length} change${rows.length === 1 ? '' : 's'}` + (sync.canSync ? ' · Sync shares them' : ''));
-      refreshGit();
+      await saveRows(rows);
+      done();
     } catch (e) {
       if (e.message !== 'cancelled') AL.toast(`Save failed: ${e.message}`, 'error');
     }
@@ -760,14 +822,16 @@
   }
   async function syncNow() {
     if (ui.syncing) return;
-    const rows = comments.dirty();
     ui.syncing = true;
     renderPanel();
     try {
+      await saved();
+      const rows = comments.dirty();
       const r = await sync.syncStore(rows, reviewer, D.report.id);
       if (Array.isArray(r.rows)) {  // the server saved them, whatever git did next
         comments.markSynced(rows);
         comments.addRemote(r.rows.filter((x) => x.report === D.report.id), { prune: true });
+        auto.refresh();
       }
       if (!r.ok) {
         AL.modal(`Sync stopped at ${r.stage || 'git'}`, h('div', null,
@@ -1400,7 +1464,7 @@
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(relayout);
   window.addEventListener('load', relayout);
   setTimeout(handleHash, 60);
-  sync.detect().then(() => { renderPanel(); refreshGit(); });
+  ready.then(() => { renderPanel(); refreshGit(); });
   refreshFromFiles();
   window.AgentLedger = { data: D, comments, sync, openPanel, openMap };
 })();

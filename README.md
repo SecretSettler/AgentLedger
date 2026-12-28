@@ -113,8 +113,8 @@ it a private remote, e.g. `gh repo create my-agent-ledger --private --source ~/a
    session (see [Writing reports](#writing-reports)).
 2. **Review.** `agentledger open` serves the store on `localhost` and opens the report. Every `##` section is a module
    you can comment on, link to and compare across versions.
-3. **Comment.** Select any text and press **Comment**. Comments are saved into the version's `comments.csv`, through
-   the local server, the GitHub API, or an exported CSV.
+3. **Comment.** Select any text and press **Comment**. Comments are saved into the version's `comments.csv`: at once
+   through the local server, or by you through the GitHub API or an exported CSV.
 4. **Ask.** Select text and press **Ask**. Your question, the quote and the thread become the prompt. The session that
    wrote the report answers: Claude Code and Pi resume a fork of it (`claude --resume --fork-session`, `pi --fork`, so
    your original session is untouched), while Codex and Antigravity resume it in place (`codex exec resume`,
@@ -170,6 +170,10 @@ flags anything out of place:
   </tr>
 </table>
 
+- **Saving:** served by `agentledger open` or `serve`, comments, replies, edits, resolves and deletions are saved into
+  the store as you make them. If the server does not answer they stay in the browser, marked *unsaved*, with a **Save**
+  button to try again. Saving writes this machine's store only; **Sync** is what shares it. Pages opened another way
+  still save when you say so (**Save to GitHub**, or **Export CSV**).
 - **Sync:** the panel's **Sync** button saves your comments, pulls what others pushed, commits (`review: <report> vN
   by <you>`) and pushes the store, so everyone who can read it sees the review on GitHub or after their own Sync.
   It is the same as `agentledger sync`, and only the machine running `agentledger serve` gets it: it commits and
@@ -186,7 +190,8 @@ flags anything out of place:
   is a joystick (drag up or down to scroll, click to open the pad); the version chain opens any version at the same module.
 - **Shortcuts:** <kbd>j</kbd>/<kbd>k</kbd> modules, <kbd>[</kbd>/<kbd>]</kbd> versions, <kbd>c</kbd> comment,
   <kbd>a</kbd> ask, <kbd>p</kbd> panel, <kbd>m</kbd> map, <kbd>n</kbd> pad, <kbd>d</kbd> dashboard, <kbd>?</kbd> help.
-- Dark mode follows your system (or the toggle in the top bar). Unsaved comments live in the browser until saved.
+- Dark mode follows your system (or the toggle in the top bar). Comments not saved yet (a failed save, a page opened from
+  disk) live in the browser until they are.
 
 ## Guide
 
